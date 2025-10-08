@@ -91,7 +91,16 @@ class StripeVerificationService {
       const checkoutSession = await stripe.checkout.sessions.create({
         customer: customerId,
         mode: 'setup',
-        payment_method_types: ['us_bank_account'],
+        payment_method_types: ['acss_debit'],
+        payment_method_options: {
+          acss_debit: {
+            currency: 'cad',
+            mandate_options: {
+              payment_schedule: 'sporadic',
+              transaction_type: 'business',
+            },
+          },
+        },
         success_url: `http://localhost:${PORT}/bank-verification-complete?session_id={CHECKOUT_SESSION_ID}`,
         cancel_url: `http://localhost:${PORT}/start-verification?canceled=true`,
         metadata: {
@@ -121,7 +130,7 @@ class StripeVerificationService {
     try {
       const paymentMethods = await stripe.paymentMethods.list({
         customer: customerId,
-        type: 'us_bank_account'
+        type: 'acss_debit'
       });
       
       this.logEvent('customer_payment_methods_retrieved', {
@@ -129,9 +138,10 @@ class StripeVerificationService {
         payment_methods_count: paymentMethods.data.length,
         payment_methods: paymentMethods.data.map(pm => ({
           id: pm.id,
-          bank_name: pm.us_bank_account?.bank_name,
-          last4: pm.us_bank_account?.last4,
-          account_type: pm.us_bank_account?.account_type
+          bank_name: pm.acss_debit?.bank_name,
+          last4: pm.acss_debit?.last4,
+          institution_number: pm.acss_debit?.institution_number,
+          transit_number: pm.acss_debit?.transit_number
         }))
       });
       
@@ -144,16 +154,16 @@ class StripeVerificationService {
 
   async verifyBankAccount(paymentMethodId: string): Promise<any> {
     try {
-      // For US bank accounts, Stripe automatically handles verification
+      // For Canadian bank accounts, Stripe automatically handles verification
       // We can check the verification status
       const paymentMethod = await stripe.paymentMethods.retrieve(paymentMethodId);
       
       this.logEvent('bank_account_verification_status', {
         payment_method_id: paymentMethodId,
-        verification_status: paymentMethod.us_bank_account?.status_details,
-        account_type: paymentMethod.us_bank_account?.account_type,
-        bank_name: paymentMethod.us_bank_account?.bank_name,
-        last4: paymentMethod.us_bank_account?.last4
+        bank_name: paymentMethod.acss_debit?.bank_name,
+        last4: paymentMethod.acss_debit?.last4,
+        institution_number: paymentMethod.acss_debit?.institution_number,
+        transit_number: paymentMethod.acss_debit?.transit_number
       });
       
       return paymentMethod;
@@ -177,7 +187,7 @@ app.get('/', (req, res) => {
 app.get('/start-verification', async (req, res) => {
   try {
     const userId = 'user_' + Date.now();
-    const email = 'tin@example.com';
+    const email = 'bradtesting@example.com';
     const canceled = req.query.canceled === 'true';
 
     // Step 1: Create Identity Verification Session
@@ -307,10 +317,10 @@ app.get('/check-verification/:customerId', async (req, res) => {
       customer_id: customerId,
       bank_accounts: paymentMethods.map(pm => ({
         id: pm.id,
-        bank_name: pm.us_bank_account?.bank_name,
-        last4: pm.us_bank_account?.last4,
-        account_type: pm.us_bank_account?.account_type,
-        status: pm.us_bank_account?.status_details
+        bank_name: pm.acss_debit?.bank_name,
+        last4: pm.acss_debit?.last4,
+        institution_number: pm.acss_debit?.institution_number,
+        transit_number: pm.acss_debit?.transit_number
       }))
     });
   } catch (error) {
@@ -367,7 +377,7 @@ app.post('/webhook', express.raw({type: 'application/json'}), async (req, res) =
       console.log('Payment method (bank account) attached to customer');
       verificationService['logEvent']('payment_method_attached', event.data.object);
       // Automatically verify the bank account
-      if (event.data.object.type === 'us_bank_account') {
+      if (event.data.object.type === 'acss_debit') {
         verificationService.verifyBankAccount(event.data.object.id).catch(console.error);
       }
       break;
