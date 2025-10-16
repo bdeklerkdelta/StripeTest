@@ -5,6 +5,7 @@ import bodyParser from 'body-parser';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as https from 'https';
+import sharp from 'sharp';
 
 dotenv.config();
 
@@ -24,6 +25,114 @@ const PORT = process.env.PORT || 3000;
 app.use(bodyParser.json());
 app.use(bodyParser.urlencoded({ extended: true }));
 
+// Path to watermark image
+const WATERMARK_PATH = path.join(__dirname, '..', 'assets', 'watermark.png');
+
+/**
+ * Apply repeating, angled, grayscale watermark pattern to an image buffer
+ * @param imageBuffer - Original image buffer
+ * @returns Buffer with watermark pattern applied
+ */
+async function applyWatermark(imageBuffer: Buffer): Promise<Buffer> {
+  try {
+    // Check if watermark file exists
+    if (!fs.existsSync(WATERMARK_PATH)) {
+      console.warn(`Watermark not found at ${WATERMARK_PATH}, returning original image`);
+      return imageBuffer;
+    }
+
+    // Get original image metadata
+    const image = sharp(imageBuffer);
+    const metadata = await image.metadata();
+    const { width = 800, height = 600 } = metadata;
+
+    // Configuration for repeating watermark pattern
+    const WATERMARK_SIZE = Math.floor(Math.min(width, height) * 0.15); // 15% of smallest dimension
+    const WATERMARK_ANGLE = -30; // Angle in degrees (negative for counter-clockwise)
+    const SPACING_X = WATERMARK_SIZE * 2; // Horizontal spacing between watermarks
+    const SPACING_Y = WATERMARK_SIZE * 1.5; // Vertical spacing between watermarks
+    const OPACITY = 0.3; // 30% opacity (0.0 to 1.0)
+
+    // Load and prepare watermark: convert to grayscale, resize, rotate, and set opacity
+    const preparedWatermark = await sharp(WATERMARK_PATH)
+      .resize(WATERMARK_SIZE, WATERMARK_SIZE, {
+        fit: 'inside',
+        withoutEnlargement: false,
+        background: { r: 0, g: 0, b: 0, alpha: 0 }
+      })
+      .grayscale() // Convert to grayscale
+      .toBuffer();
+
+    // Get actual watermark dimensions after resize
+    const wmMetadata = await sharp(preparedWatermark).metadata();
+    const wmWidth = wmMetadata.width || WATERMARK_SIZE;
+    const wmHeight = wmMetadata.height || WATERMARK_SIZE;
+
+    // Rotate the watermark
+    const rotatedWatermark = await sharp(preparedWatermark)
+      .rotate(WATERMARK_ANGLE, {
+        background: { r: 0, g: 0, b: 0, alpha: 0 }
+      })
+      .toBuffer();
+
+    // Get rotated watermark dimensions
+    const rotatedMetadata = await sharp(rotatedWatermark).metadata();
+    const rotatedWidth = rotatedMetadata.width || wmWidth;
+    const rotatedHeight = rotatedMetadata.height || wmHeight;
+
+    // Apply opacity by compositing with a transparent layer
+    const watermarkWithOpacity = await sharp(rotatedWatermark)
+      .composite([
+        {
+          input: Buffer.from([255, 255, 255, Math.floor(255 * OPACITY)]),
+          raw: {
+            width: 1,
+            height: 1,
+            channels: 4
+          },
+          tile: true,
+          blend: 'dest-in'
+        }
+      ])
+      .toBuffer();
+
+    // Calculate how many watermarks we need to cover the image
+    const numColumns = Math.ceil(width / SPACING_X) + 2;
+    const numRows = Math.ceil(height / SPACING_Y) + 2;
+
+    // Create array of watermark positions for tiled pattern
+    const compositeOperations: any[] = [];
+    
+    for (let row = -1; row < numRows; row++) {
+      for (let col = -1; col < numColumns; col++) {
+        // Offset every other row for a brick-like pattern
+        const offsetX = (row % 2) * (SPACING_X / 2);
+        const left = Math.floor(col * SPACING_X + offsetX - rotatedWidth / 2);
+        const top = Math.floor(row * SPACING_Y - rotatedHeight / 2);
+
+        compositeOperations.push({
+          input: watermarkWithOpacity,
+          top: top,
+          left: left,
+          blend: 'over'
+        });
+      }
+    }
+
+    // Composite all watermarks onto the original image
+    const watermarkedImage = await image
+      .composite(compositeOperations)
+      .toBuffer();
+
+    const totalWatermarks = compositeOperations.length;
+    console.log(`Repeating watermark pattern applied: ${totalWatermarks} watermarks (${numRows} rows × ${numColumns} cols) at ${WATERMARK_ANGLE}° angle`);
+    return watermarkedImage;
+  } catch (error) {
+    console.error('Error applying watermark:', error);
+    // Return original image if watermarking fails
+    return imageBuffer;
+  }
+}
 
 // Simple in-memory storage for demonstration (replace with database in production)
 interface VerificationRecord {
@@ -867,13 +976,18 @@ app.get('/proxy-photo/:fileId', async (req, res) => {
     
     if (!imageResponse.ok) {
       const errorText = await imageResponse.text();
-      console.error(` Failed to fetch image: ${imageResponse.status} ${imageResponse.statusText}`);
+      console.error(`Failed to fetch image: ${imageResponse.status} ${imageResponse.statusText}`);
       console.error(`   Response: ${errorText}`);
       throw new Error(`Failed to fetch image: ${imageResponse.statusText}`);
     }
 
     // Get the image as a buffer
-    const imageBuffer = await imageResponse.arrayBuffer();
+    const imageBuffer = Buffer.from(await imageResponse.arrayBuffer());
+    
+    console.log(`Image fetched: ${imageBuffer.byteLength} bytes`);
+    
+    // Apply watermark to the image
+    const watermarkedBuffer = await applyWatermark(imageBuffer);
     
     // Set appropriate headers
     const contentType = imageResponse.headers.get('content-type') || 'image/jpeg';
@@ -881,10 +995,10 @@ app.get('/proxy-photo/:fileId', async (req, res) => {
     res.setHeader('Cache-Control', 'private, max-age=3600'); // Cache for 1 hour
     res.setHeader('Content-Disposition', `inline; filename="${fileId}.jpg"`);
     
-    console.log(`Serving image: ${imageBuffer.byteLength} bytes, type: ${contentType}`);
+    console.log(`Serving watermarked image: ${watermarkedBuffer.byteLength} bytes, type: ${contentType}`);
     
-    // Send the image
-    res.send(Buffer.from(imageBuffer));
+    // Send the watermarked image
+    res.send(watermarkedBuffer);
   } catch (error) {
     console.error('Error proxying photo:', error);
     res.status(500).send('Error loading image');
